@@ -277,7 +277,7 @@ class PS5LektorApp:
             textvariable=self.voice_var,
             values=self._voice_labels,
             state="readonly",
-            width=30,
+            width=40,
         )
         voice_combo.pack(side=tk.LEFT, padx=(8, 12))
         voice_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_settings_changed())
@@ -345,8 +345,22 @@ class PS5LektorApp:
         self.interrupt_var = tk.BooleanVar(value=self.cfg.interrupt_on_new)
         tk.Checkbutton(
             voice_card,
-            text="Przerwij poprzednią kwestię, gdy na ekranie pojawi się nowa wiadomość (zalecane w grach)",
+            text="Przerwij poprzednią kwestię, gdy pojawi się nowa (zapobiega nawarstwianiu dialogów)",
             variable=self.interrupt_var,
+            command=self._on_settings_changed,
+            font=("Segoe UI", 9),
+            fg=fg,
+            bg=card_bg,
+            selectcolor="#0f172a",
+            activebackground=card_bg,
+            activeforeground=fg,
+        ).pack(anchor="w")
+
+        self.instant_var = tk.BooleanVar(value=self.cfg.instant_mode)
+        tk.Checkbutton(
+            voice_card,
+            text="⚡ Tryb błyskawiczny (czytaj od 1. wykrytej klatki bez czekania — najszybsza reakcja)",
+            variable=self.instant_var,
             command=self._on_settings_changed,
             font=("Segoe UI", 9),
             fg=fg,
@@ -522,6 +536,7 @@ class PS5LektorApp:
         self.cfg.rate_percent = int(self.rate_var.get())
         self.cfg.volume = round(self.vol_var.get() / 100.0, 2)
         self.cfg.interrupt_on_new = bool(self.interrupt_var.get())
+        self.cfg.instant_mode = bool(self.instant_var.get())
         self.cfg.high_contrast_mode = bool(self.contrast_var.get())
         self.cfg.secondary_enabled = bool(self.secondary_enabled_var.get())
         self.cfg.show_overlay_frame = bool(self.show_frame_var.get())
@@ -713,12 +728,12 @@ class PS5LektorApp:
 
         primary_stab = SubtitleStabilizer(
             similarity_threshold=self.cfg.similarity_threshold,
-            stability_scans=self.cfg.stability_scans,
+            stability_scans=1 if self.cfg.instant_mode else self.cfg.stability_scans,
             min_chars=self.cfg.min_chars,
         )
         secondary_stab = SubtitleStabilizer(
             similarity_threshold=self.cfg.similarity_threshold,
-            stability_scans=max(2, self.cfg.stability_scans),
+            stability_scans=2,
             min_chars=self.cfg.min_chars,
             repeat_cooldown_sec=30.0,
         )
@@ -727,6 +742,7 @@ class PS5LektorApp:
             with mss.mss() as sct:
                 while not self._stop_scan.is_set():
                     t0 = time.monotonic()
+                    primary_stab.stability_scans = 1 if self.cfg.instant_mode else self.cfg.stability_scans
                     force_now = self._force_read_event.is_set()
                     if force_now:
                         self._force_read_event.clear()
@@ -773,7 +789,7 @@ class PS5LektorApp:
                                 pass
 
                     elapsed = time.monotonic() - t0
-                    target_delay = max(0.12, self.cfg.scan_interval_ms / 1000.0)
+                    target_delay = max(0.08, self.cfg.scan_interval_ms / 1000.0)
                     wait_left = target_delay - elapsed
                     if wait_left > 0:
                         self._stop_scan.wait(timeout=wait_left)
@@ -799,13 +815,12 @@ class PS5LektorApp:
 
 
 def _run_self_test() -> int:
-    """Wbudowany autotest weryfikujący OCR, Edge TTS, pygame i pyttsx3 w wersji .exe."""
-    import io
-    import sys
-    import edge_tts
+    """Wbudowany autotest weryfikujący OCR, Piper TTS, pygame i pyttsx3 w wersji .exe."""
+    import time as _time
     import pygame
     import pyttsx3
     from PIL import Image, ImageDraw, ImageFont
+    from tts_engine import SpeechEngine
 
     log_path = APP_DIR / "selftest_result.txt"
     lines = []
@@ -819,25 +834,24 @@ def _run_self_test() -> int:
             font = ImageFont.load_default()
         draw.text((40, 40), "Idź na północ i otwórz bramę.", fill=(255, 255, 255), font=font)
         ocr = WindowsOcrReader("pl")
+        t_ocr = _time.perf_counter()
         text = ocr.recognize_image(img)
+        ocr_ms = (_time.perf_counter() - t_ocr) * 1000
         assert "bram" in text.lower(), f"OCR failed: {text}"
-        lines.append(f"OCR_OK: {text}")
+        lines.append(f"OCR_OK ({ocr_ms:.0f} ms): {text}")
 
-        # 2. Edge TTS + pygame MP3
-        async def _tts():
-            comm = edge_tts.Communicate("Test wersji przenośnej.", voice="pl-PL-MarekNeural")
-            buf = bytearray()
-            async for ch in comm.stream():
-                if ch["type"] == "audio":
-                    buf.extend(ch["data"])
-            return bytes(buf)
-
-        mp3 = asyncio.run(_tts())
-        assert len(mp3) > 1500, "Empty MP3"
-        pygame.mixer.init(frequency=24000, size=-16, channels=1)
-        pygame.mixer.music.load(io.BytesIO(mp3))
-        pygame.mixer.quit()
-        lines.append(f"EDGE_TTS_PYGAME_OK: {len(mp3)} bytes")
+        # 2. Lokalny Piper TTS (Gosia + Darkman) + pygame Sound
+        se = SpeechEngine(voice="piper:pl_PL-gosia-medium", rate_percent=15, volume=0.0)
+        voice_obj = se._load_piper_voice("piper:pl_PL-gosia-medium")
+        t_p = _time.perf_counter()
+        chunks = list(voice_obj.synthesize("Naciśnij kwadrat, aby otworzyć ciężkie drzwi."))
+        p_ms = (_time.perf_counter() - t_p) * 1000
+        total_bytes = sum(len(c.audio_int16_bytes) for c in chunks)
+        assert total_bytes > 4000, "Empty Piper PCM"
+        snd = pygame.mixer.Sound(buffer=chunks[0].audio_int16_bytes)
+        assert snd.get_length() > 0.3
+        se.shutdown()
+        lines.append(f"PIPER_LOCAL_OK ({p_ms:.0f} ms): {total_bytes} bytes")
 
         # 3. Offline SAPI5 driver
         eng = pyttsx3.init()

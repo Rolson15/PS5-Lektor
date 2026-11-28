@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -42,16 +42,17 @@ class AppConfig:
     secondary_region: Optional[Dict[str, int]] = None
     secondary_enabled: bool = False
 
-    # Ustawienia lektora
-    voice: str = "pl-PL-MarekNeural"  # lub "pl-PL-ZofiaNeural" lub "offline"
-    rate_percent: int = 10  # od -30 do +50
-    volume: float = 1.0  # od 0.1 do 1.0
+    # Ustawienia lektora (domyślnie szybki lokalny neuronowy Piper PL ~150ms)
+    voice: str = "piper:pl_PL-gosia-medium"
+    rate_percent: int = 15  # od -25 do +50
+    volume: float = 1.0  # od 0.2 do 1.0
     interrupt_on_new: bool = True  # przerywa poprzednią kwestię przy nowym tekście
 
-    # Ustawienia przechwytywania i OCR
-    scan_interval_ms: int = 350  # co ile ms sprawdzać ekran
+    # Ustawienia przechwytywania i OCR (niskie opóźnienie)
+    scan_interval_ms: int = 120  # co ile ms sprawdzać ekran (~8 razy/s)
+    instant_mode: bool = False  # True = reaguj po 1 skanie (~100ms), False = po 2 skanach (~220ms)
     high_contrast_mode: bool = False  # filtr jasnych napisów dla trudnego tła
-    stability_scans: int = 2  # ile kolejnych skanów z tym samym tekstem przed odczytem
+    stability_scans: int = 2
     min_chars: int = 3  # ignoruj pojedyncze losowe znaki z HUD
     similarity_threshold: float = 0.82  # powyżej tej wartości uznaj tekst za taki sam
     show_overlay_frame: bool = False  # pokazuj subtelną ramkę zaznaczonego obszaru
