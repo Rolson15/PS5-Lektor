@@ -1,0 +1,12 @@
+.venv/
+venv/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+config.json
+historia_napisow.txt
+selftest_result.txt
+*.zip
