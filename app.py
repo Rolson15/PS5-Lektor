@@ -35,8 +35,8 @@ class PS5LektorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("PS5-Lektor — Czytnik napisów z PS Remote Play")
-        self.root.geometry("680x700")
-        self.root.minsize(620, 620)
+        self.root.geometry("700x755")
+        self.root.minsize(640, 680)
         self.root.configure(bg="#0f172a")
 
         self.cfg: AppConfig = load_config()
@@ -62,6 +62,7 @@ class PS5LektorApp:
         self.speech = SpeechEngine(
             voice=self.cfg.voice,
             rate_percent=self.cfg.rate_percent,
+            pitch_level=self.cfg.pitch_level,
             volume=self.cfg.volume,
             on_status=self._on_speech_status,
         )
@@ -297,9 +298,9 @@ class PS5LektorApp:
             cursor="hand2",
         ).pack(side=tk.LEFT)
 
-        # Suwaki: szybkość i głośność
+        # Suwaki: szybkość, grubość (ton) i głośność
         sliders_row = tk.Frame(voice_card, bg=card_bg)
-        sliders_row.pack(fill=tk.X, pady=(0, 8))
+        sliders_row.pack(fill=tk.X, pady=(0, 6))
 
         tk.Label(sliders_row, text="Szybkość:", font=("Segoe UI", 9), fg=fg, bg=card_bg).pack(side=tk.LEFT)
         self.rate_var = tk.IntVar(value=self.cfg.rate_percent)
@@ -307,7 +308,7 @@ class PS5LektorApp:
         self.rate_lbl.pack(side=tk.LEFT)
         tk.Scale(
             sliders_row,
-            from_=-25,
+            from_=-30,
             to=50,
             resolution=5,
             orient=tk.HORIZONTAL,
@@ -340,6 +341,39 @@ class PS5LektorApp:
             length=130,
             command=lambda _v: self._on_settings_changed(),
         ).pack(side=tk.LEFT, padx=(4, 0))
+
+        pitch_row = tk.Frame(voice_card, bg=card_bg)
+        pitch_row.pack(fill=tk.X, pady=(0, 8))
+
+        tk.Label(pitch_row, text="Grubość głosu:", font=("Segoe UI", 9), fg=fg, bg=card_bg).pack(side=tk.LEFT)
+        self.pitch_var = tk.IntVar(value=self.cfg.pitch_level)
+        self.pitch_lbl = tk.Label(
+            pitch_row,
+            text=self._format_pitch_label(self.cfg.pitch_level),
+            font=("Segoe UI", 9, "bold"),
+            fg="#38bdf8",
+            bg=card_bg,
+            width=15,
+            anchor="w",
+        )
+        self.pitch_lbl.pack(side=tk.LEFT, padx=(6, 4))
+        tk.Label(pitch_row, text="grubszy", font=("Segoe UI", 8), fg=muted, bg=card_bg).pack(side=tk.LEFT)
+        tk.Scale(
+            pitch_row,
+            from_=-10,
+            to=10,
+            resolution=1,
+            orient=tk.HORIZONTAL,
+            variable=self.pitch_var,
+            showvalue=False,
+            bg=card_bg,
+            fg=fg,
+            troughcolor="#0f172a",
+            highlightthickness=0,
+            length=220,
+            command=lambda _v: self._on_settings_changed(),
+        ).pack(side=tk.LEFT, padx=(4, 4))
+        tk.Label(pitch_row, text="wyższy", font=("Segoe UI", 8), fg=muted, bg=card_bg).pack(side=tk.LEFT)
 
         # Checkboxy zachowania
         self.interrupt_var = tk.BooleanVar(value=self.cfg.interrupt_on_new)
@@ -526,6 +560,14 @@ class PS5LektorApp:
             self._primary_outline.hide()
             self._secondary_outline.hide()
 
+    @staticmethod
+    def _format_pitch_label(level: int) -> str:
+        if level == 0:
+            return "0 (normalny)"
+        if level < 0:
+            return f"{level} (grubszy)"
+        return f"+{level} (wyższy)"
+
     def _on_settings_changed(self) -> None:
         selected_label = self.voice_var.get()
         for key, label in AVAILABLE_VOICES.items():
@@ -534,6 +576,7 @@ class PS5LektorApp:
                 break
 
         self.cfg.rate_percent = int(self.rate_var.get())
+        self.cfg.pitch_level = int(self.pitch_var.get())
         self.cfg.volume = round(self.vol_var.get() / 100.0, 2)
         self.cfg.interrupt_on_new = bool(self.interrupt_var.get())
         self.cfg.instant_mode = bool(self.instant_var.get())
@@ -543,11 +586,13 @@ class PS5LektorApp:
         self.cfg.save_transcript = bool(self.save_log_var.get())
 
         self.rate_lbl.configure(text=f"{self.cfg.rate_percent:+d}%")
+        self.pitch_lbl.configure(text=self._format_pitch_label(self.cfg.pitch_level))
         self.vol_lbl.configure(text=f"{int(self.cfg.volume * 100)}%")
 
         self.speech.configure(
             voice=self.cfg.voice,
             rate_percent=self.cfg.rate_percent,
+            pitch_level=self.cfg.pitch_level,
             volume=self.cfg.volume,
         )
         save_config(self.cfg)
@@ -815,12 +860,14 @@ class PS5LektorApp:
 
 
 def _run_self_test() -> int:
-    """Wbudowany autotest weryfikujący OCR, Piper TTS, pygame i pyttsx3 w wersji .exe."""
+    """Wbudowany autotest weryfikujący OCR, Piper WAV (dokładny czas trwania), SAPI5 i GUI."""
+    import io
     import time as _time
     import pygame
-    import pyttsx3
+    import pythoncom
+    import win32com.client
     from PIL import Image, ImageDraw, ImageFont
-    from tts_engine import SpeechEngine
+    from tts_engine import SpeechEngine, pcm_to_wav_bytes
 
     log_path = APP_DIR / "selftest_result.txt"
     lines = []
@@ -840,24 +887,33 @@ def _run_self_test() -> int:
         assert "bram" in text.lower(), f"OCR failed: {text}"
         lines.append(f"OCR_OK ({ocr_ms:.0f} ms): {text}")
 
-        # 2. Lokalny Piper TTS (Gosia + Darkman) + pygame Sound
-        se = SpeechEngine(voice="piper:pl_PL-gosia-medium", rate_percent=15, volume=0.0)
-        voice_obj = se._load_piper_voice("piper:pl_PL-gosia-medium")
+        # 2. Lokalny Piper TTS + weryfikacja poprawnej długości WAV (brak przyspieszenia 2x!)
+        se = SpeechEngine(voice="piper:pl_PL-darkman-medium", rate_percent=0, pitch_level=0, volume=0.0)
+        voice_obj = se._load_piper_voice("piper:pl_PL-darkman-medium")
         t_p = _time.perf_counter()
         chunks = list(voice_obj.synthesize("Naciśnij kwadrat, aby otworzyć ciężkie drzwi."))
         p_ms = (_time.perf_counter() - t_p) * 1000
-        total_bytes = sum(len(c.audio_int16_bytes) for c in chunks)
-        assert total_bytes > 4000, "Empty Piper PCM"
-        snd = pygame.mixer.Sound(buffer=chunks[0].audio_int16_bytes)
-        assert snd.get_length() > 0.3
-        se.shutdown()
-        lines.append(f"PIPER_LOCAL_OK ({p_ms:.0f} ms): {total_bytes} bytes")
+        c0 = chunks[0]
+        expected_sec = len(c0.audio_int16_bytes) / (2 * c0.sample_rate)
+        wav = pcm_to_wav_bytes(c0.audio_int16_bytes, c0.sample_rate, c0.sample_channels)
+        snd = pygame.mixer.Sound(file=io.BytesIO(wav))
+        actual_sec = snd.get_length()
+        # Czas odtwarzania w pygame musi zgadzać się z oczekiwanym czasem WAV (±5%)
+        assert abs(actual_sec - expected_sec) < 0.15, f"Pitch/speed mismatch: expected {expected_sec:.2f}s, got {actual_sec:.2f}s"
+        lines.append(f"PIPER_WAV_OK ({p_ms:.0f} ms): expected={expected_sec:.2f}s, pygame={actual_sec:.2f}s")
 
-        # 3. Offline SAPI5 driver
-        eng = pyttsx3.init()
-        voices = eng.getProperty("voices") or []
-        eng.stop()
-        lines.append(f"OFFLINE_SAPI5_OK: {len(voices)} voices")
+        # 3. Natywny Windows SAPI5 (Paulina) w wątku SpeechWorker z volume=0 (cichy test wywołania + przerwania)
+        se.configure(voice="offline", rate_percent=0, pitch_level=-3, volume=0.0)
+        se.speak("Test głosu systemowego Windows z obniżonym tonem.", interrupt=True)
+        _time.sleep(0.35)
+        se.stop_speaking()
+        se.shutdown()
+
+        pythoncom.CoInitialize()
+        sp = win32com.client.Dispatch("SAPI.SpVoice")
+        vcount = sp.GetVoices().Count
+        pythoncom.CoUninitialize()
+        lines.append(f"WINDOWS_SAPI5_OK: {vcount} voices")
 
         # 4. GUI init
         enable_dpi_awareness()

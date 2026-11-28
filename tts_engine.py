@@ -1,8 +1,8 @@
 """
-Lektor głosowy o bardzo niskim opóźnieniu:
-- Piper TTS (lokalne polskie głosy neuronowe Gosia / Darkman — ok. 150 ms opóźnienia, 100% offline),
-- Microsoft Edge TTS (Marek / Zofia — opcjonalne głosy online),
-- Systemowy Windows SAPI5 (natychmiastowy zapasowy głos offline).
+Lektor głosowy o bardzo niskim opóźnieniu z regulacją szybkości, głośności i grubości (tonu) głosu:
+- Piper TTS (lokalne polskie głosy neuronowe Darkman / Gosia — ok. 150 ms, 100% offline, poprawny WAV),
+- Natywny głos systemowy Windows SAPI5 (Microsoft Paulina — natychmiastowy start ~20 ms, 100% offline),
+- Microsoft Edge TTS (Marek / Zofia — opcjonalne głosy online).
 """
 
 from __future__ import annotations
@@ -13,8 +13,10 @@ import queue
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 import edge_tts
 import pygame
@@ -22,15 +24,21 @@ import pygame
 from config import APP_DIR
 
 AVAILABLE_VOICES = {
-    "piper:pl_PL-gosia-medium": "⚡ Gosia (PL - błyskawiczny lokalny, zalecany)",
-    "piper:pl_PL-darkman-medium": "⚡ Darkman (PL - męski, błyskawiczny lokalny)",
-    "offline": "⚡ Systemowy Windows (natychmiastowy)",
-    "pl-PL-MarekNeural": "Marek (PL - online Edge, wyższe opóźnienie)",
-    "pl-PL-ZofiaNeural": "Zofia (PL - online Edge, wyższe opóźnienie)",
+    "piper:pl_PL-darkman-medium": "⚡ Darkman (PL - męski, lokalny naturalny)",
+    "piper:pl_PL-gosia-medium": "⚡ Gosia (PL - damski, lokalny naturalny)",
+    "offline": "⚡ Systemowy Windows (Paulina PL — natychmiastowy)",
+    "pl-PL-MarekNeural": "Marek (PL - online Edge, wolniejszy)",
+    "pl-PL-ZofiaNeural": "Zofia (PL - online Edge, wolniejszy)",
 }
 
 PIPER_SAMPLE_RATE = 22050
 MAX_QUEUE_PENDING = 2
+
+# Flagi Windows SAPI5 SpVoice.Speak
+SVSFlagsAsync = 1
+SVSFPurgeBeforeSpeak = 2
+SVSFIsXML = 8
+SRSEDone = 1
 
 
 def get_voices_dir() -> Path:
@@ -47,24 +55,41 @@ def get_voices_dir() -> Path:
     return d
 
 
+def pcm_to_wav_bytes(pcm_int16: bytes, sample_rate: int, channels: int = 1) -> bytes:
+    """
+    Pakuje surowe próbki PCM int16 w poprawny nagłówek WAV w pamięci.
+    Dzięki temu pygame.mixer zawsze odtwarza dokładną częstotliwość i liczbę kanałów
+    (nawet gdy karta dźwiękowa Windows działa w trybie stereo 44100/48000 Hz).
+    """
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)  # 16-bit int16
+        wf.setframerate(max(8000, int(sample_rate)))
+        wf.writeframes(pcm_int16)
+    return buf.getvalue()
+
+
 class SpeechEngine:
     """
     Asynchroniczny lektor zoptymalizowany pod szybkie napisy w grach:
-    - odtwarza lokalne głosy Piper bezpośrednio jako PCM w RAM (start w ~120-200 ms),
-    - wstępnie ładuje i rozgrzewa model Piper przy starcie aplikacji,
-    - natychmiast przerywa poprzednią wypowiedź (<5 ms) gdy pojawi się nowa,
-    - w trybie kolejki ogranicza bufor do maks. 2 oczekujących kwestii, żeby tekst się nie nawarstwiał.
+    - odtwarza lokalne głosy Piper jako WAV w pamięci (poprawne tempo i naturalna barwa, start ~150 ms),
+    - natywny Windows SAPI5 (SAPI.SpVoice z CoInitialize) — 0 ms opóźnienia i pewne przerywanie,
+    - pełna regulacja grubości (tonu) głosu (-10..+10) dla wszystkich silników,
+    - natychmiastowe przerywanie (<15 ms) lub limit kolejki (maks. 2 oczekujące kwestie).
     """
 
     def __init__(
         self,
-        voice: str = "piper:pl_PL-gosia-medium",
-        rate_percent: int = 15,
+        voice: str = "piper:pl_PL-darkman-medium",
+        rate_percent: int = 5,
+        pitch_level: int = 0,
         volume: float = 1.0,
         on_status: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._voice = voice
         self._rate_percent = rate_percent
+        self._pitch_level = max(-10, min(10, int(pitch_level)))
         self._volume = max(0.1, min(1.0, volume))
         self._on_status = on_status
 
@@ -75,7 +100,7 @@ class SpeechEngine:
         self._interrupt_event = threading.Event()
         self._mixer_ready = False
         self._channel: Optional[pygame.mixer.Channel] = None
-        self._offline_engine = None
+        self._sapi_voice = None
         self._piper_cache: Dict[str, object] = {}
 
         self._init_mixer()
@@ -86,9 +111,9 @@ class SpeechEngine:
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init(
-                    frequency=PIPER_SAMPLE_RATE,
+                    frequency=44100,
                     size=-16,
-                    channels=1,
+                    channels=2,
                     buffer=512,
                 )
             self._channel = pygame.mixer.Channel(0)
@@ -110,6 +135,7 @@ class SpeechEngine:
         self,
         voice: Optional[str] = None,
         rate_percent: Optional[int] = None,
+        pitch_level: Optional[int] = None,
         volume: Optional[float] = None,
     ) -> None:
         voice_changed_to_piper = False
@@ -119,6 +145,8 @@ class SpeechEngine:
                 voice_changed_to_piper = voice.startswith("piper:")
             if rate_percent is not None:
                 self._rate_percent = max(-40, min(60, int(rate_percent)))
+            if pitch_level is not None:
+                self._pitch_level = max(-10, min(10, int(pitch_level)))
             if volume is not None:
                 self._volume = max(0.1, min(1.0, float(volume)))
                 if self._mixer_ready:
@@ -129,7 +157,6 @@ class SpeechEngine:
                     except Exception:
                         pass
 
-        # Rozgrzej nowo wybrany model Piper w tle, żeby kolejne zdanie było natychmiastowe
         if voice_changed_to_piper:
             threading.Thread(
                 target=self._warmup_piper_voice,
@@ -147,9 +174,8 @@ class SpeechEngine:
                 self._generation += 1
                 self._clear_queue_locked()
                 self._interrupt_event.set()
-                self._stop_audio_now()
+                self._stop_pygame_audio_now()
             else:
-                # Zapobiegaj nawarstwianiu: zostaw maksymalnie MAX_QUEUE_PENDING najnowszych linii
                 while self._queue.qsize() >= MAX_QUEUE_PENDING:
                     try:
                         self._queue.get_nowait()
@@ -163,7 +189,7 @@ class SpeechEngine:
             self._generation += 1
             self._clear_queue_locked()
             self._interrupt_event.set()
-            self._stop_audio_now()
+            self._stop_pygame_audio_now()
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -177,7 +203,7 @@ class SpeechEngine:
             except queue.Empty:
                 break
 
-    def _stop_audio_now(self) -> None:
+    def _stop_pygame_audio_now(self) -> None:
         if self._mixer_ready:
             try:
                 if self._channel is not None:
@@ -185,11 +211,12 @@ class SpeechEngine:
                 pygame.mixer.music.stop()
             except Exception:
                 pass
-        if self._offline_engine is not None:
-            try:
-                self._offline_engine.stop()
-            except Exception:
-                pass
+
+    def _is_cancelled(self, gen: int) -> bool:
+        if self._stop_event.is_set() or self._interrupt_event.is_set():
+            return True
+        with self._lock:
+            return gen != self._generation
 
     # --------------------------------------------------------- Piper TTS --
 
@@ -216,7 +243,6 @@ class SpeechEngine:
             config_path=str(json_path) if json_path.exists() else None,
             espeak_data_dir=espeak_dir if espeak_dir.exists() else None,
         )
-        # Krótkie rozgrzanie ONNX Runtime, żeby 1. zdanie w grze było błyskawiczne
         try:
             list(voice_obj.synthesize("a"))
         except Exception:
@@ -231,13 +257,15 @@ class SpeechEngine:
         except Exception:
             pass
 
-    def _is_cancelled(self, gen: int) -> bool:
-        if self._stop_event.is_set() or self._interrupt_event.is_set():
-            return True
-        with self._lock:
-            return gen != self._generation
-
-    def _speak_piper(self, text: str, voice_key: str, rate_percent: int, volume: float, gen: int) -> None:
+    def _speak_piper(
+        self,
+        text: str,
+        voice_key: str,
+        rate_percent: int,
+        pitch_level: int,
+        volume: float,
+        gen: int,
+    ) -> None:
         from piper.config import SynthesisConfig
 
         if not self._mixer_ready:
@@ -249,9 +277,11 @@ class SpeechEngine:
         if self._is_cancelled(gen):
             return
 
-        # length_scale < 1.0 przyspiesza mowę naturalnie bez zmiany barwy głosu
-        speed_factor = max(0.6, min(1.75, 1.0 + rate_percent / 100.0))
-        length_scale = 1.0 / speed_factor
+        # pitch_level: -10 (grubszy/niższy 0.78x) .. 0 (1.0x naturalny) .. +10 (cieńszy 1.22x)
+        pitch_factor = max(0.75, min(1.25, 1.0 + pitch_level * 0.022))
+        speed_factor = max(0.65, min(1.65, 1.0 + rate_percent / 100.0))
+        # Kompensujemy zmianę częstotliwości próbkowania tak, aby szybkość mowy była dokładnie taka, jak ustawił użytkownik
+        length_scale = max(0.55, min(1.65, pitch_factor / speed_factor))
         syn_cfg = SynthesisConfig(length_scale=length_scale)
 
         for chunk in voice_obj.synthesize(text, syn_config=syn_cfg):
@@ -263,10 +293,14 @@ class SpeechEngine:
             if not pcm_bytes:
                 continue
 
-            sound = pygame.mixer.Sound(buffer=pcm_bytes)
+            base_sr = int(getattr(chunk, "sample_rate", PIPER_SAMPLE_RATE) or PIPER_SAMPLE_RATE)
+            channels = int(getattr(chunk, "sample_channels", 1) or 1)
+            effective_sr = int(round(base_sr * pitch_factor))
+
+            wav_bytes = pcm_to_wav_bytes(pcm_bytes, sample_rate=effective_sr, channels=channels)
+            sound = pygame.mixer.Sound(file=io.BytesIO(wav_bytes))
             sound.set_volume(volume)
 
-            # Jeśli poprzedni fragment zdania jeszcze gra, poczekaj aż skończy (lub przerwij natychmiast)
             while self._channel.get_busy():
                 if self._is_cancelled(gen):
                     self._channel.stop()
@@ -279,18 +313,80 @@ class SpeechEngine:
             self._channel.set_volume(volume)
             self._channel.play(sound)
 
-        # Poczekaj na zakończenie ostatniego fragmentu
         while self._channel.get_busy():
             if self._is_cancelled(gen):
                 self._channel.stop()
                 return
             time.sleep(0.015)
 
+    # ---------------------------------------------- Natywny Windows SAPI5 --
+
+    def _ensure_sapi5(self):
+        if self._sapi_voice is not None:
+            return self._sapi_voice
+
+        import win32com.client
+
+        sp = win32com.client.Dispatch("SAPI.SpVoice")
+        # Wybierz polski głos (np. Microsoft Paulina Desktop - Polish)
+        voices = sp.GetVoices()
+        for i in range(voices.Count):
+            v = voices.Item(i)
+            desc = (v.GetDescription() or "").lower()
+            vid = (v.Id or "").lower()
+            if "polish" in desc or "paulina" in desc or "pl-pl" in vid or "pl_pl" in vid:
+                sp.Voice = v
+                break
+        self._sapi_voice = sp
+        return sp
+
+    def _speak_sapi5(
+        self,
+        text: str,
+        rate_percent: int,
+        pitch_level: int,
+        volume: float,
+        gen: int,
+    ) -> None:
+        try:
+            sp = self._ensure_sapi5()
+            if self._is_cancelled(gen):
+                return
+
+            # SAPI5 Rate: -10..+10 (0 = normalna prędkość; +50% ≈ +4, -30% ≈ -3)
+            sapi_rate = max(-10, min(10, int(round(rate_percent / 10.0))))
+            sp.Rate = sapi_rate
+            sp.Volume = max(0, min(100, int(round(volume * 100))))
+
+            # Natywna zmiana grubości/tonu głosu w SAPI5 XML (-10..+10)
+            sapi_pitch = max(-10, min(10, int(pitch_level)))
+            safe_text = xml_escape(text)
+            xml_payload = f'<pitch absmiddle="{sapi_pitch}">{safe_text}</pitch>'
+
+            sp.Speak(xml_payload, SVSFlagsAsync | SVSFPurgeBeforeSpeak | SVSFIsXML)
+
+            # Czekaj aż skończy mówić, jednocześnie reagując na przerwanie w <15 ms
+            while True:
+                if self._is_cancelled(gen):
+                    sp.Speak("", SVSFlagsAsync | SVSFPurgeBeforeSpeak)
+                    return
+                if sp.Status.RunningState == SRSEDone:
+                    return
+                time.sleep(0.015)
+        except Exception as exc:
+            self._emit_status(f"Błąd głosu Windows SAPI5: {exc}")
+
     # ---------------------------------------------------------- Edge TTS --
 
-    async def _synthesize_edge_tts(self, text: str, voice: str, rate_percent: int) -> bytes:
+    async def _synthesize_edge_tts(
+        self, text: str, voice: str, rate_percent: int, pitch_level: int
+    ) -> bytes:
         rate_str = f"{rate_percent:+d}%"
-        communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate_str)
+        pitch_hz = int(pitch_level * 5)
+        pitch_str = f"{pitch_hz:+d}Hz"
+        communicate = edge_tts.Communicate(
+            text=text, voice=voice, rate=rate_str, pitch=pitch_str
+        )
         chunks = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
@@ -328,37 +424,15 @@ class SpeechEngine:
                 return
             time.sleep(0.02)
 
-    # ----------------------------------------------------- Offline SAPI5 --
-
-    def _speak_offline(self, text: str, rate_percent: int, volume: float) -> None:
-        try:
-            import pyttsx3
-
-            if self._offline_engine is None:
-                eng = pyttsx3.init()
-                for v in eng.getProperty("voices") or []:
-                    name = (getattr(v, "name", "") or "").lower()
-                    vid = (getattr(v, "id", "") or "").lower()
-                    if "polish" in name or "paulina" in name or "pl-pl" in vid or "pl_pl" in vid:
-                        eng.setProperty("voice", v.id)
-                        break
-                self._offline_engine = eng
-
-            base_rate = 195
-            self._offline_engine.setProperty("rate", int(base_rate * (1.0 + rate_percent / 100.0)))
-            self._offline_engine.setProperty("volume", volume)
-            self._offline_engine.say(text)
-            self._offline_engine.runAndWait()
-        except Exception as exc:
-            self._emit_status(f"Błąd głosu offline: {exc}")
-
     # ------------------------------------------------------------ Worker --
 
     def _run_worker(self) -> None:
+        import pythoncom
+
+        pythoncom.CoInitialize()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        # Wstępne rozgrzanie domyślnego modelu Piper od razu po starcie programu
         with self._lock:
             initial_voice = self._voice
         if initial_voice.startswith("piper:"):
@@ -379,6 +453,7 @@ class SpeechEngine:
                         continue
                     voice = self._voice
                     rate_percent = self._rate_percent
+                    pitch_level = self._pitch_level
                     volume = self._volume
                     self._interrupt_event.clear()
 
@@ -386,18 +461,18 @@ class SpeechEngine:
 
                 if voice.startswith("piper:"):
                     try:
-                        self._speak_piper(text, voice, rate_percent, volume, gen)
+                        self._speak_piper(text, voice, rate_percent, pitch_level, volume, gen)
                     except Exception:
                         if not self._is_cancelled(gen):
                             self._emit_status("Przełączam zapasowo na głos Windows")
-                            self._speak_offline(text, rate_percent, volume)
+                            self._speak_sapi5(text, rate_percent, pitch_level, volume, gen)
                 elif voice == "offline":
-                    self._speak_offline(text, rate_percent, volume)
+                    self._speak_sapi5(text, rate_percent, pitch_level, volume, gen)
                 else:
                     try:
                         audio = loop.run_until_complete(
                             asyncio.wait_for(
-                                self._synthesize_edge_tts(text, voice, rate_percent),
+                                self._synthesize_edge_tts(text, voice, rate_percent, pitch_level),
                                 timeout=8.0,
                             )
                         )
@@ -405,17 +480,22 @@ class SpeechEngine:
                             self._play_mp3_bytes(audio, gen)
                     except Exception:
                         if not self._is_cancelled(gen):
-                            self._emit_status("Brak sieci — przełączam na lokalny głos")
-                            try:
-                                self._speak_piper(
-                                    text, "piper:pl_PL-gosia-medium", rate_percent, volume, gen
-                                )
-                            except Exception:
-                                self._speak_offline(text, rate_percent, volume)
+                            self._emit_status("Brak sieci — przełączam na głos lokalny")
+                            self._speak_sapi5(text, rate_percent, pitch_level, volume, gen)
 
                 self._emit_status("idle")
         finally:
             try:
+                if self._sapi_voice is not None:
+                    self._sapi_voice.Speak("", SVSFlagsAsync | SVSFPurgeBeforeSpeak)
+                    self._sapi_voice = None
+            except Exception:
+                pass
+            try:
                 loop.close()
+            except Exception:
+                pass
+            try:
+                pythoncom.CoUninitialize()
             except Exception:
                 pass

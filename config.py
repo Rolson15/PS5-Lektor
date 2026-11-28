@@ -42,9 +42,10 @@ class AppConfig:
     secondary_region: Optional[Dict[str, int]] = None
     secondary_enabled: bool = False
 
-    # Ustawienia lektora (domyślnie szybki lokalny neuronowy Piper PL ~150ms)
-    voice: str = "piper:pl_PL-gosia-medium"
-    rate_percent: int = 15  # od -25 do +50
+    # Ustawienia lektora (domyślnie szybki lokalny neuronowy Piper PL ~160ms, naturalne tempo)
+    voice: str = "piper:pl_PL-darkman-medium"
+    rate_percent: int = 5  # od -30 do +50
+    pitch_level: int = 0  # grubość/ton głosu: od -10 (bardzo gruby/niski) do +10 (wyższy)
     volume: float = 1.0  # od 0.2 do 1.0
     interrupt_on_new: bool = True  # przerywa poprzednią kwestię przy nowym tekście
 
